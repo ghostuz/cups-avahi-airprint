@@ -1,0 +1,218 @@
+#!/bin/sh
+#
+# hplj1018-firmware - firmware supervisor for the HP LaserJet 1018 (03f0:4117).
+#
+# The LaserJet 1018 is a host-based (ZJS) printer: its firmware lives in RAM
+# and is lost whenever the printer is powered off, so it must be re-downloaded
+# after every power-on before it can accept jobs.  This daemon:
+#
+#   1. detects the printer over USB - at container start and continuously;
+#   2. downloads sihp1018.dl whenever the printer reports no FWVER;
+#   3. does the same again on every power cycle / re-plug;
+#   4. gates the CUPS queue: jobs are only released once FWVER confirms the
+#      firmware was loaded successfully.
+#
+# The download is delegated to the CUPS "usb" backend - the exact mechanism
+# foo2zjs' hplj1018 hotplug script uses on CUPS/libusb systems.  Sending the
+# .dl as a "print job" streams it raw to the printer's bulk endpoint, which
+# the printer's boot loader accepts as firmware.  No usblp kernel module is
+# required: the backend speaks libusb and detaches usblp if it happens to be
+# bound.
+#
+# Environment:
+#   HPLJ1018_FIRMWARE       path to sihp1018.dl
+#                           (default /usr/share/hplj1018/firmware/sihp1018.dl)
+#   HPLJ1018_QUEUE          CUPS queue name to gate; unset = auto-detect the
+#                           queue whose device-uri mentions 1018
+#   HPLJ1018_URI            pin one usb://... URI (only needed when several
+#                           matching printers are attached)
+#   HPLJ1018_POLL           poll interval, seconds (default 5)
+#   HPLJ1018_VERIFY_WINDOW  seconds to wait for FWVER after a download before
+#                           allowing a retry (default 45)
+#   HPLJ1018_USB_BACKEND    override the CUPS usb backend path (for tests)
+
+FIRMWARE=${HPLJ1018_FIRMWARE:-/usr/share/hplj1018/firmware/sihp1018.dl}
+POLL=${HPLJ1018_POLL:-5}
+VERIFY_WINDOW=${HPLJ1018_VERIFY_WINDOW:-45}
+USB_BACKEND=${HPLJ1018_USB_BACKEND:-/usr/lib/cups/backend/usb}
+PINNED_URI=${HPLJ1018_URI:-}
+QUEUE=${HPLJ1018_QUEUE:-}
+STATE_FILE=/run/hplj1018.state
+
+MAX_ATTEMPTS=3      # download attempts per power-on session
+ABSENT_RESET=600    # reset the attempt budget after this long powered off
+LOG_THROTTLE=60     # re-log repeated gate failures at most every N seconds
+GIVEUP_THROTTLE=300 # re-log "giving up" at most every N seconds
+
+last_download_at=0
+last_giveup=0
+last_fwmissing=0
+absent_since=0
+attempts=0
+download_pid=""
+prev="none"
+
+log() { echo "$(date '+%F %T') [hplj1018-fw] $*"; }
+
+# record the current state where ops/tests can read it
+state() { printf '%s\n' "$1" > "$STATE_FILE" 2>/dev/null || true; }
+
+# --- CUPS queue gating ----------------------------------------------------
+
+find_queue() {
+    [ -n "$QUEUE" ] && { echo "$QUEUE"; return 0; }
+    lpstat -v 2>/dev/null |
+        sed -n 's/^device for \([^:]*\): usb:[^ ]*1018.*/\1/p' |
+        head -n 1
+}
+
+log_gate_failure() {
+    # $1 = enable|disable, $2 = queue name
+    local mark now last
+    mark="/run/hplj1018.gatefail.$1"
+    now=$(date +%s)
+    last=0
+    [ -f "$mark" ] && last=$(cat "$mark" 2>/dev/null)
+    if [ $((now - last)) -ge "$LOG_THROTTLE" ]; then
+        echo "$now" > "$mark" 2>/dev/null || true
+        log "cups$1 $2 failed - cupsd not up yet or queue missing; will retry"
+    fi
+}
+
+gate_disable() {
+    local q
+    q=$(find_queue)
+    [ -n "$q" ] || return 0
+    cupsdisable "$q" >/dev/null 2>&1 || log_gate_failure disable "$q"
+}
+
+gate_enable() {
+    local q
+    q=$(find_queue)
+    [ -n "$q" ] || return 0
+    cupsenable "$q" >/dev/null 2>&1 || log_gate_failure enable "$q"
+}
+
+# --- USB listing via the CUPS backend --------------------------------------
+
+# The usb backend invoked with no arguments lists every USB printer it can
+# see, one line per printer:
+#   direct usb://HP/LaserJet%201018?serial=XXX "..." "..." "<1284 device id>"
+# The 1284 device id contains "FWVER:..." only when firmware is loaded.
+list_printers() {
+    timeout 30 "$USB_BACKEND" 2>/dev/null || true
+}
+
+find_printer_line() {
+    local list
+    list=$(list_printers)
+    if [ -n "$PINNED_URI" ]; then
+        printf '%s\n' "$list" | grep -F -- "$PINNED_URI" | head -n 1
+    else
+        printf '%s\n' "$list" | grep -i 'laserjet[^"]*1018' | head -n 1
+    fi
+}
+
+# --- firmware download -----------------------------------------------------
+
+start_download() {
+    # $1 = usb:// URI from the backend listing
+    log "no FWVER - downloading firmware to $1 (attempt $attempts/$MAX_ATTEMPTS)"
+    # The backend will typically exit non-zero: the printer resets and
+    # re-enumerates while the write is still in flight.  Success is judged
+    # by FWVER appearing in the next listings, not by the exit code.
+    (
+        DEVICE_URI="$1" timeout 90 "$USB_BACKEND" 1 1 1 1 "" "$FIRMWARE" \
+            >/dev/null 2>&1
+    ) &
+    download_pid=$!
+}
+
+cleanup() {
+    log "shutting down"
+    [ -n "$download_pid" ] && kill "$download_pid" 2>/dev/null
+    exit 0
+}
+trap cleanup TERM INT
+
+# --- main loop --------------------------------------------------------------
+
+log "firmware supervisor starting (firmware=$FIRMWARE poll=${POLL}s queue=${QUEUE:-auto})"
+
+if [ ! -s "$FIRMWARE" ]; then
+    log "ERROR: firmware file missing or empty: $FIRMWARE"
+    log "ERROR: printer cannot print; place sihp1018.dl there and restart"
+fi
+if [ ! -x "$USB_BACKEND" ]; then
+    log "ERROR: CUPS usb backend not found: $USB_BACKEND"
+fi
+
+state absent
+
+while :; do
+    now=$(date +%s)
+    line=$(find_printer_line)
+
+    if [ -z "$line" ]; then
+        # printer absent or powered off
+        [ "$prev" != "absent" ] && log "printer not detected - queue disabled"
+        gate_disable
+        prev="absent"
+        state absent
+
+        # a long absence starts a fresh attempt budget (new power-on session)
+        [ "$absent_since" = "0" ] && absent_since=$now
+        if [ $((now - absent_since)) -ge "$ABSENT_RESET" ]; then
+            attempts=0
+            absent_since=$now
+        fi
+
+        # drop any in-flight download: the device is gone
+        [ -n "$download_pid" ] && kill "$download_pid" 2>/dev/null
+        download_pid=""
+    else
+        absent_since=0
+        uri=$(printf '%s\n' "$line" | sed 's/^direct \(usb:[^ ]*\).*/\1/')
+
+        if printf '%s\n' "$line" | grep -q 'FWVER'; then
+            # firmware loaded - release the queue
+            [ "$prev" != "loaded" ] && log "firmware loaded (FWVER present) - queue enabled"
+            gate_enable
+            prev="loaded"
+            state loaded
+            attempts=0
+            download_pid=""
+        else
+            # boot mode - hold the queue, get the firmware in
+            [ "$prev" != "boot" ] && log "printer detected without firmware (boot mode)"
+            gate_disable
+            prev="boot"
+            state boot
+
+            # reap a finished download
+            if [ -n "$download_pid" ] && ! kill -0 "$download_pid" 2>/dev/null; then
+                download_pid=""
+            fi
+
+            if [ -z "$download_pid" ] && [ $((now - last_download_at)) -ge "$VERIFY_WINDOW" ]; then
+                if [ "$attempts" -ge "$MAX_ATTEMPTS" ]; then
+                    if [ $((now - last_giveup)) -ge "$GIVEUP_THROTTLE" ]; then
+                        last_giveup=$now
+                        log "ERROR: $MAX_ATTEMPTS download attempts failed - keeping the queue disabled until the printer is power-cycled or replugged"
+                    fi
+                elif [ ! -s "$FIRMWARE" ]; then
+                    if [ $((now - last_fwmissing)) -ge "$GIVEUP_THROTTLE" ]; then
+                        last_fwmissing=$now
+                        log "ERROR: firmware file missing: $FIRMWARE"
+                    fi
+                else
+                    attempts=$((attempts + 1))
+                    last_download_at=$now
+                    start_download "$uri"
+                fi
+            fi
+        fi
+    fi
+
+    sleep "$POLL"
+done

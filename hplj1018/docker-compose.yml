@@ -1,0 +1,33 @@
+version: '3.5'
+
+# HP LaserJet 1018 as a network (AirPrint) printer.
+#
+# Extra requirements over the base image:
+#   - /dev/bus/usb exposed: the firmware download and printing both need
+#     raw USB access, so `privileged: true` (or an explicit device cgroup
+#     rule) is required.
+#   - `build.context` is the repo root, where hplj1018/Dockerfile lives.
+#
+# BASE_IMAGE may point at a locally built base image
+# (docker build -t cups-avahi-airprint:local .) instead of the ghcr one.
+
+services:
+  cups:
+    container_name: cups-hplj1018
+    build:
+      context: ..
+      dockerfile: hplj1018/Dockerfile
+      args:
+        BASE_IMAGE: "ghcr.io/pocho-labs/cups-avahi-airprint:latest"
+    restart: unless-stopped
+    network_mode: "host"
+    privileged: true
+    volumes:
+      - "./config:/config"
+      - "/dev/bus/usb:/dev/bus/usb"
+    environment:
+      CUPSADMIN: "cupsadmin"
+      CUPSPASSWORD: "cupsadmin"
+      # Optional: pin the CUPS queue name the firmware supervisor gates.
+      # Leave unset to auto-detect the queue whose device-uri mentions 1018.
+      # HPLJ1018_QUEUE: "LaserJet_1018"

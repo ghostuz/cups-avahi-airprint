@@ -1,0 +1,133 @@
+# HP LaserJet 1018 — firmware supervisor
+
+The HP LaserJet 1018 is a *host-based* (ZJS / "winprinter") printer: its
+firmware lives in RAM and is **lost on every power-off**. The printer boots
+as a dumb USB device (HP id `03f0:4117`) that cannot print until the
+firmware file `sihp1018.dl` is streamed to it over USB. The foo2zjs project
+documents this; every power-on needs a fresh download.
+
+This directory turns that into a managed, always-on mechanism:
+
+| File | Purpose |
+|---|---|
+| `hplj1018-firmware` | Supervisor daemon: detects the printer, downloads firmware, gates the CUPS queue |
+| `Dockerfile` | Derived image: adds `sihp1018.dl` + the supervisor on top of the base image |
+| `entrypoint.sh` | Starts the supervisor alongside the stock entrypoint |
+| `docker-compose.yml` | Ready-to-run stack with USB access |
+| `test/` | Mock-backend self-test (no printer hardware needed) |
+
+## How it works
+
+```
+ poll every HPLJ1018_POLL seconds
+    │
+    ├─ printer not on USB ──────────────► cupsdisable <queue>
+    │
+    ├─ printer present, ID has FWVER ───► cupsenable <queue>      (loaded)
+    │
+    └─ printer present, ID lacks FWVER ─► cupsdisable <queue>     (boot mode)
+             │
+             └─ run CUPS usb backend with sihp1018.dl as the job
+                (raw stream to the printer's bulk endpoint)
+                └─ printer resets & re-enumerates
+                   └─ FWVER appears in the next listing ─► cupsenable
+```
+
+Detection and download both go through the **CUPS `usb` backend** — the
+exact mechanism foo2zjs' own `hplj1018` hotplug script uses on CUPS/libusb
+systems (`load_cups()` in the foo2zjs source):
+
+- the backend with no arguments lists every USB printer plus its IEEE-1284
+  device id — `FWVER:...` is present **only** when firmware is loaded;
+- the backend invoked as a print job streams the file raw to the bulk
+  endpoint, which the boot loader accepts as firmware (the `.dl` is
+  PJL-wrapped data).
+
+No `usblp` kernel module is needed: the backend speaks libusb and detaches
+`usblp` if the host happens to bind it. The download's exit code is ignored
+by design — the printer resets mid-write, so success is judged by `FWVER`
+appearing afterwards. Up to 3 attempts per power-on, 45 s apart; if they
+all fail the queue stays disabled until the printer is power-cycled or
+replugged.
+
+The supervisor is a **long-running daemon, not a one-shot startup hook**:
+it keeps watching while the container runs, so each power cycle triggers
+its own download and the queue is only open while firmware is confirmed
+loaded. Current state is written to `/run/hplj1018.state`
+(`absent` / `boot` / `loaded`).
+
+## Build & run
+
+Build the base image from the repo root, then start this stack:
+
+```bash
+docker build -t cups-avahi-airprint:local .
+docker compose -f hplj1018/docker-compose.yml up -d
+```
+
+To use the published ghcr.io base image instead, set
+`BASE_IMAGE: "ghcr.io/pocho-labs/cups-avahi-airprint:latest"` in
+`docker-compose.yml` (the default) and skip the first build.
+
+USB access: the container needs `/dev/bus/usb` and `privileged: true`
+(or an equivalent `device_cgroup_rules` entry). Both the firmware download
+and CUPS printing require raw USB.
+
+> **WSL2 / Docker Desktop**: the USB device must be attached to the WSL
+> distribution first (`usbipd-win bind --busid <id>` then
+> `usbipd attach --wsl` on the Windows side).
+
+## Create the printer queue
+
+1. Open the CUPS web UI: `http://<host ip>:631` (login `CUPSADMIN` /
+   `CUPSPASSWORD`).
+2. Add Printer → the 1018 should appear among the discovered USB devices
+   (it shows up even in boot mode).
+3. Driver: **HP LaserJet 1018 Foomatic/foo2zjs** (from the foo2zjs build
+   already in the image).
+4. Tick **Share This Printer** so it is advertised via AirPrint.
+
+If the queue name differs from `LaserJet_1018`, set `HPLJ1018_QUEUE` in the
+compose file; otherwise the supervisor auto-detects the queue whose
+device-uri mentions `1018`.
+
+## Environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HPLJ1018_FIRMWARE` | `/usr/share/hplj1018/firmware/sihp1018.dl` | Firmware file to download |
+| `HPLJ1018_QUEUE` | *(auto-detect)* | CUPS queue name to gate |
+| `HPLJ1018_URI` | *(first match)* | Pin one `usb://…` URI (several printers attached) |
+| `HPLJ1018_POLL` | `5` | USB poll interval, seconds |
+| `HPLJ1018_VERIFY_WINDOW` | `45` | Seconds to wait for `FWVER` before a retry |
+| `HPLJ1018_USB_BACKEND` | `/usr/lib/cups/backend/usb` | Backend path override (tests) |
+
+## Behavior matrix
+
+| Event | Supervisor action |
+|---|---|
+| Container start, printer off | Queue disabled, keeps watching |
+| Container start, printer on & loaded | Queue enabled (no re-download) |
+| Container start, printer in boot mode | Firmware downloaded, then queue enabled |
+| Printer power-cycled / replugged | Boot mode detected → fresh download → queue enabled |
+| Printer unplugged / powered off | Queue disabled until it returns |
+| Download fails (3 attempts) | Queue stays disabled, retried after next power cycle |
+
+## Firmware licensing
+
+`sihp1018.dl` is proprietary firmware, Copyright Hewlett-Packard,
+redistributed by the foo2zjs project (see foo2zjs `COPYING`). The derived
+image fetches it at build time from the same mirror the base image uses for
+foo2zjs itself. Do not redistribute the image publicly without checking
+the firmware's redistribution terms.
+
+## Testing without a printer
+
+`hplj1018/test/run-selftest.sh` drives the supervisor through a complete
+power-on / download / power-cycle sequence using a mock USB backend —
+verifying startup detection, download-on-detection, FWVER gating, and
+re-download after a power cycle:
+
+```bash
+hplj1018/test/run-selftest.sh            # expects cups-avahi-airprint:local
+```

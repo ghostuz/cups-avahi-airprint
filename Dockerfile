@@ -1,11 +1,12 @@
 FROM alpine:3.20
 
 # Install required packages
+# (cups-pdf was removed from the Alpine repos entirely; it only provided a
+# virtual "print to PDF" printer, which this image does not need)
 RUN echo -e "https://dl-cdn.alpinelinux.org/alpine/edge/testing\nhttps://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories && \
     apk add --update \
         cups \
         cups-libs \
-        cups-pdf \
         cups-client \
         cups-filters \
         cups-dev \
@@ -61,5 +62,11 @@ RUN chmod +x /root/*
 # cupsd.conf is provided via ADD root / above (root/etc/cups/cupsd.conf)
 # Only Avahi config needs patching
 RUN sed -i 's/.*enable-dbus=.*/enable-dbus=yes/' /etc/avahi/avahi-daemon.conf
+
+# Alpine sets SystemGroup lpadmin in cups-files.conf (CUPS 2.4 reads it
+# there, not cupsd.conf), which blocks root over the unix socket.  Add root
+# so scripted administration works (e.g. the hplj1018 firmware supervisor's
+# cupsenable/cupsdisable gating).
+RUN sed -i 's/^SystemGroup .*/SystemGroup lpadmin root/' /etc/cups/cups-files.conf
 
 CMD ["/root/run_cups.sh"]

@@ -72,6 +72,15 @@ The HP LaserJet P1005 is a host-based (Winprinter) printer that requires the `fo
 
 The printer will appear in AirPrint on iOS and macOS automatically.
 
+## HP LaserJet 1018 (firmware-download printers)
+
+The HP LaserJet 1018 loses its firmware on every power-off: `sihp1018.dl`
+must be streamed to it over USB after **each** power-on before it can
+print. `hplj1018/` provides a derived image and a long-running firmware
+supervisor that detects the printer, downloads the firmware on every power
+cycle, and keeps the CUPS queue disabled until the load is confirmed
+(`FWVER` in the device id) — see [hplj1018/README.md](hplj1018/README.md).
+
 ## Printing via network socket (AppSocket/JetDirect) with delayed power-on
 
 If your printer is connected via AppSocket/JetDirect (`socket://`) and is powered on on-demand (e.g. via Home Assistant or a smart plug), make sure the device bridging the printer to the network (print server, router USB port, etc.) is fully connected **before** the printer finishes initializing.

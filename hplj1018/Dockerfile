@@ -1,0 +1,36 @@
+# Derived image for HP LaserJet 1018 and other firmware-download (ZJS)
+# printers: adds the sihp1018.dl firmware plus a supervisor daemon that
+# re-downloads it after every printer power-on.
+#
+# Build from the repo root:
+#   docker build -f hplj1018/Dockerfile --build-arg BASE_IMAGE=... .
+#
+# The base image already builds foo2zjs from source but ships no firmware.
+# sihp1018.dl is proprietary HP firmware (Copyright Hewlett-Packard)
+# redistributed by the foo2zjs project; see foo2zjs COPYING.
+
+ARG BASE_IMAGE=ghcr.io/pocho-labs/cups-avahi-airprint:latest
+FROM ${BASE_IMAGE}
+
+# Fetch the firmware tarball (same mirror the base image uses for foo2zjs)
+# and convert sihp1018.img to the downloadable sihp1018.dl with foo2zjs'
+# own arm2hpdl tool.
+RUN set -eux; \
+    command -v gcc >/dev/null 2>&1 || apk add --no-cache build-base; \
+    mkdir -p /usr/share/hplj1018/firmware /tmp/fwbuild; \
+    cd /tmp/fwbuild; \
+    wget -q https://foo2zjs.linkevich.net/foo2zjs/foo2zjs.tar.gz; \
+    tar xzf foo2zjs.tar.gz; \
+    wget -q http://foo2zjs.linkevich.net/foo2zjs/firmware/sihp1018.tar.gz; \
+    tar xzf sihp1018.tar.gz; \
+    gcc -O2 -o arm2hpdl foo2zjs/arm2hpdl.c; \
+    ./arm2hpdl sihp1018.img > /usr/share/hplj1018/firmware/sihp1018.dl; \
+    test "$(stat -c %s /usr/share/hplj1018/firmware/sihp1018.dl)" -gt 100000; \
+    head -c 32 /usr/share/hplj1018/firmware/sihp1018.dl | grep -q 'PJL'; \
+    rm -rf /tmp/fwbuild
+
+COPY hplj1018/hplj1018-firmware /usr/local/sbin/hplj1018-firmware
+COPY hplj1018/entrypoint.sh /root/run_cups_fw.sh
+RUN chmod +x /usr/local/sbin/hplj1018-firmware /root/run_cups_fw.sh
+
+CMD ["/root/run_cups_fw.sh"]
