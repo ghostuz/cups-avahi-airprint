@@ -130,4 +130,40 @@ re-download after a power cycle:
 
 ```bash
 hplj1018/test/run-selftest.sh            # expects cups-avahi-airprint:local
+hplj1018/test/run-selftest.sh ghcr.io/pocho-labs/cups-avahi-airprint:latest
 ```
+
+## Publishing to Aliyun ACR & running on a NAS
+
+Build and push the image for a NAS (x86 Debian, e.g. 绿联 UGOS):
+
+```bash
+hplj1018/release-acr.sh                  # → .../d2xstudio/cups-avahi-airprint:hplj1018
+```
+
+The release script pins the quirks Aliyun personal ACR needs
+(`oci-mediatypes=false`, `--provenance=false`, retries) and reuses cached
+docker login credentials.
+
+On the NAS (docker installed, printer plugged into a NAS USB port):
+
+```bash
+docker login crpi-ru8ikm2h37qovpu5.cn-chengdu.personal.cr.aliyuncs.com
+docker compose -f hplj1018/nas-compose.yml up -d
+```
+
+Then create the queue at `http://<nas-ip>:631` (see "Create the printer
+queue" above). Two NAS-specific notes:
+
+- **mDNS port conflict**: NAS platforms run their own Bonjour/avahi which
+  collides with the container's on UDP 5353 in host network mode
+  ("bind() failed: Address in use" in logs, printers invisible to
+  phones). Either disable the NAS's Bonjour service or run the container
+  on a **macvlan** network (its own LAN IP/MAC; USB device mounts still
+  work — the supervisor's gating is over the local socket, unaffected).
+- **USB**: disable any NAS feature that claims USB printers (print-server
+  apps). No `usblp` kernel module is needed — the CUPS backend detaches it
+  if the NAS kernel happens to bind it.
+- **Extra ports**: the image also listens on 9100 (AppSocket) and 515
+  (LPD) for Android OEM print dialogs whose manual "add by IP" probes
+  those ports instead of IPP/631.

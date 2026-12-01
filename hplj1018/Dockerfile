@@ -12,6 +12,18 @@
 ARG BASE_IMAGE=ghcr.io/pocho-labs/cups-avahi-airprint:latest
 FROM ${BASE_IMAGE}
 
+# Alpine sets SystemGroup lpadmin in cups-files.conf (CUPS 2.4 reads it
+# there, not cupsd.conf), which blocks root over the unix socket and would
+# break the firmware supervisor's cupsenable/cupsdisable gating.  Applied
+# here so the derived image works from any base, including published ghcr
+# images built before the fix.
+RUN sed -i 's/^SystemGroup .*/SystemGroup lpadmin root/' /etc/cups/cups-files.conf
+
+# Also listen on 9100 (AppSocket/JetDirect) and 515 (LPD): some Android
+# OEM print dialogs' manual "add by IP" only probes those ports.  cupsd
+# speaks both protocols natively; jobs go to the default queue.
+RUN sed -i 's|^Listen /run/cups/cups.sock|Listen /run/cups/cups.sock\nListen 0.0.0.0:9100\nListen 0.0.0.0:515|' /etc/cups/cupsd.conf
+
 # Fetch the firmware tarball (same mirror the base image uses for foo2zjs)
 # and convert sihp1018.img to the downloadable sihp1018.dl with foo2zjs'
 # own arm2hpdl tool.
