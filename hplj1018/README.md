@@ -159,7 +159,7 @@ queue" above). Two NAS-specific notes:
   collides with the container's on UDP 5353 in host network mode
   ("bind() failed: Address in use" in logs, printers invisible to
   phones). `nas-compose.yml` avoids this with an **ipvlan** network (own
-  LAN IP, e.g. 192.168.1.20); USB device mounts and the supervisor's
+  LAN IP, e.g. 192.168.1.50); USB device mounts and the supervisor's
   local-socket gating are unaffected. If mDNS multicast doesn't cross the
   ipvlan driver, the identical compose works on a **macvlan** network.
 - **USB**: disable any NAS feature that claims USB printers (print-server

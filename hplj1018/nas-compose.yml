@@ -1,6 +1,6 @@
 # HP LaserJet 1018 AirPrint 服务 —— NAS(绿联 UGOS/Debian x86)部署版
 #
-# 网络:ipvlan(外部网络,容器独立 LAN IP 192.168.1.20,不与 UGOS 自带
+# 网络:ipvlan(外部网络,容器独立 LAN IP 192.168.1.50,不与 UGOS 自带
 # mDNS 抢 5353)。网络需先建好:
 #
 #   docker network create -d ipvlan \
@@ -8,9 +8,9 @@
 #     -o parent=<NAS 网卡名,如 eth0> ipvlan
 #
 # 注意:
-#   - 192.168.1.20 要选 DHCP 地址池之外的静态 IP(去路由器后台确认);
-#   - ipvlan 的父接口隔离:NAS 自己访问不到 192.168.1.20,属正常现象,
-#     CUPS 网页用其他设备(手机/电脑)打开 http://192.168.1.20:631;
+#   - 192.168.1.50 要选 DHCP 地址池之外的静态 IP(去路由器后台确认);
+#   - ipvlan 的父接口隔离:NAS 自己访问不到 192.168.1.50,属正常现象,
+#     CUPS 网页用其他设备(手机/电脑)打开 http://192.168.1.50:631;
 #   - 若打印机在手机/电脑上搜不到(mDNS 组播没穿过 ipvlan),把网络换成
 #     macvlan 即可(compose 写法一样,建网命令 -d macvlan)。
 #
@@ -36,7 +36,7 @@ services:
       - 192.168.1.1
     networks:
       ipvlan:
-        ipv4_address: 192.168.1.20
+        ipv4_address: 192.168.1.50
 
 networks:
   ipvlan:
