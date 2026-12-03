@@ -32,6 +32,8 @@ services:
       CUPSPASSWORD: "cupsadmin"
       AVAHI_HOSTNAME: "cups-airprint"
       HPLJ1018_QUEUE: "LaserJet_1018"
+      # 容器接口 MTU 对齐混合网络(父接口 9000 时手动降 1500)
+      HPLJ1018_MTU: "1500"
     dns:
       - 192.168.1.1
     networks:
