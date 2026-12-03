@@ -79,18 +79,43 @@ log_gate_failure() {
     fi
 }
 
+queue_state() {
+    # stdout: enabled | disabled | "" (unknown/cupsd down)
+    local q
+    q=$(find_queue)
+    [ -n "$q" ] || { echo ""; return; }
+    lpstat -p "$q" 2>/dev/null | grep -q ' disabled ' && { echo disabled; return; }
+    lpstat -p "$q" 2>/dev/null | grep -q ' enabled ' && { echo enabled; return; }
+    echo ""
+}
+
 gate_disable() {
+    # Only act when the actual queue state differs from the desired one:
+    # a no-op cupsdisable every poll tick is NOT harmless - every
+    # Pause-Printer makes cupsd re-register the dnssd services, and
+    # avahi's re-probing makes Android's printer list flicker.
     local q
     q=$(find_queue)
     [ -n "$q" ] || return 0
-    cupsdisable "$q" >/dev/null 2>&1 || log_gate_failure disable "$q"
+    [ "$(queue_state)" = "disabled" ] && return 0
+    if cupsdisable "$q" >/dev/null 2>&1; then
+        log "queue disabled"
+    else
+        log_gate_failure disable "$q"
+    fi
 }
 
 gate_enable() {
+    # Same as above for Resume-Printer.
     local q
     q=$(find_queue)
     [ -n "$q" ] || return 0
-    cupsenable "$q" >/dev/null 2>&1 || log_gate_failure enable "$q"
+    [ "$(queue_state)" = "enabled" ] && return 0
+    if cupsenable "$q" >/dev/null 2>&1; then
+        log "queue enabled"
+    else
+        log_gate_failure enable "$q"
+    fi
 }
 
 # Android manual "add by IP" sends Get-Printer-Attributes to /ipp/print,
