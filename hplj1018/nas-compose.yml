@@ -1,33 +1,43 @@
 # HP LaserJet 1018 AirPrint 服务 —— NAS(绿联 UGOS/Debian x86)部署版
 #
+# 网络:ipvlan(外部网络,容器独立 LAN IP 192.168.1.20,不与 UGOS 自带
+# mDNS 抢 5353)。网络需先建好:
+#
+#   docker network create -d ipvlan \
+#     --subnet=192.168.1.0/24 --gateway=192.168.1.1 \
+#     -o parent=<NAS 网卡名,如 eth0> ipvlan
+#
+# 注意:
+#   - 192.168.1.20 要选 DHCP 地址池之外的静态 IP(去路由器后台确认);
+#   - ipvlan 的父接口隔离:NAS 自己访问不到 192.168.1.20,属正常现象,
+#     CUPS 网页用其他设备(手机/电脑)打开 http://192.168.1.20:631;
+#   - 若打印机在手机/电脑上搜不到(mDNS 组播没穿过 ipvlan),把网络换成
+#     macvlan 即可(compose 写法一样,建网命令 -d macvlan)。
+#
 # 用法(NAS 上):
 #   docker login crpi-ru8ikm2h37qovpu5.cn-chengdu.personal.cr.aliyuncs.com
 #   docker compose -f nas-compose.yml up -d
-#
-# 前提:
-#   - 打印机 USB 线插在 NAS 的 USB 口
-#   - 容器需要 raw USB 访问:privileged + /dev/bus/usb
-#   - host 网络(组播/AirPrint 需要)
-#
-# 注意 UGOS 自带的 mDNS/Bonjour 服务会与容器 avahi 抢 5353 端口:
-#   若 docker logs 里出现 "bind() failed: Address in use",手机/电脑搜不到
-#   AirPrint 打印机,可停用 NAS 的 Bonjour 服务(绿联 App 的局域网发现会
-#   受影响),或改用 macvlan 网络给容器独立 IP(见 hplj1018/README.md)。
 
 services:
   cups:
     container_name: cups-hplj1018
     image: crpi-ru8ikm2h37qovpu5.cn-chengdu.personal.cr.aliyuncs.com/d2xstudio/cups-avahi-airprint:hplj1018
     restart: unless-stopped
-    network_mode: "host"
-    privileged: true
+    privileged: true                      # raw USB 访问(固件下载 + 打印)
     volumes:
       - "./config:/config"
       - "/dev/bus/usb:/dev/bus/usb"
     environment:
       CUPSADMIN: "cupsadmin"
       CUPSPASSWORD: "cupsadmin"
-      # 改个不冲突的 mDNS 主机名(默认 cups-airprint 即可)
       AVAHI_HOSTNAME: "cups-airprint"
-      # 建队列后填上队列名(不填则自动识别 usb://...1018 的队列)
       HPLJ1018_QUEUE: "LaserJet_1018"
+    dns:
+      - 192.168.1.1
+    networks:
+      ipvlan:
+        ipv4_address: 192.168.1.20
+
+networks:
+  ipvlan:
+    external: true
