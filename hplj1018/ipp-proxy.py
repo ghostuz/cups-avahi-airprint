@@ -107,7 +107,10 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             # http.client re-sets Content-Length from the body; forwarding
             # the original one produces duplicate CL headers that cupsd's
             # parser rejects with 400.  Expect: 100-continue is already
-            # consumed by this proxy, so drop it too.
+            # consumed by this proxy, so drop it too.  Drop Host as well:
+            # cupsd rejects loopback connections whose Host header is a
+            # foreign IP (DNS-rebinding protection) - http.client fills in
+            # the upstream's own Host instead.
             headers = {
                 k: v
                 for k, v in self.headers.items()
@@ -117,6 +120,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     "expect",
                     "transfer-encoding",
                     "connection",
+                    "host",
                 )
             }
             conn.request(
