@@ -93,6 +93,22 @@ gate_enable() {
     cupsenable "$q" >/dev/null 2>&1 || log_gate_failure enable "$q"
 }
 
+# Android manual "add by IP" sends Get-Printer-Attributes to /ipp/print,
+# which CUPS maps to the DEFAULT destination - and answers "printer or
+# class does not exist" when none is set.  Make sure our queue is the
+# default as soon as it exists (idempotent, done once per container run).
+default_ensured=0
+ensure_default() {
+    local q
+    q=$(find_queue)
+    [ -n "$q" ] || return 0
+    [ "$default_ensured" = "1" ] && return 0
+    if lpadmin -d "$q" >/dev/null 2>&1; then
+        default_ensured=1
+        log "set default printer: $q"
+    fi
+}
+
 # --- USB listing via the CUPS backend --------------------------------------
 
 # The usb backend invoked with no arguments lists every USB printer it can
@@ -151,6 +167,7 @@ state absent
 
 while :; do
     now=$(date +%s)
+    ensure_default
     line=$(find_printer_line)
 
     if [ -z "$line" ]; then
