@@ -24,6 +24,11 @@ RUN sed -i 's/^SystemGroup .*/SystemGroup lpadmin root/' /etc/cups/cups-files.co
 # speaks both protocols natively; jobs go to the default queue.
 RUN sed -i 's|^Listen /run/cups/cups.sock|Listen /run/cups/cups.sock\nListen 0.0.0.0:9100\nListen 0.0.0.0:515|' /etc/cups/cupsd.conf
 
+# Move cupsd off 631 to 632: the ipp-proxy owns 631 and rewrites the
+# Mopria-style /ipp/print and /ipp/printer paths to the real queue path
+# (CUPS has no such paths; Android manual "add by IP" probes only them).
+RUN sed -i 's/^Listen 0.0.0.0:631$/Listen 0.0.0.0:632/' /etc/cups/cupsd.conf
+
 # Fetch the firmware tarball (same mirror the base image uses for foo2zjs)
 # and convert sihp1018.img to the downloadable sihp1018.dl with foo2zjs'
 # own arm2hpdl tool.
@@ -42,7 +47,8 @@ RUN set -eux; \
     rm -rf /tmp/fwbuild
 
 COPY hplj1018/hplj1018-firmware /usr/local/sbin/hplj1018-firmware
+COPY hplj1018/ipp-proxy.py /usr/local/sbin/ipp-proxy.py
 COPY hplj1018/entrypoint.sh /root/run_cups_fw.sh
-RUN chmod +x /usr/local/sbin/hplj1018-firmware /root/run_cups_fw.sh
+RUN chmod +x /usr/local/sbin/hplj1018-firmware /usr/local/sbin/ipp-proxy.py /root/run_cups_fw.sh
 
 CMD ["/root/run_cups_fw.sh"]

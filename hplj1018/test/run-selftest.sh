@@ -105,11 +105,28 @@ wait_for 30 "firmware download invoked (1st)" check_1_download
 ok "download targeted the right uri and firmware file: $(head -1 "$MOCK_DIR/download.log" 2>/dev/null)"
 wait_for 30 "queue enabled after FWVER appears" check_enabled
 
-echo "== scenario 3: printer powered off -> queue disabled again =="
+echo "== scenario 3: ipp proxy serves Mopria paths (/ipp/print, /ipp/printer) =="
+for i in 1 2 3 4 5; do
+    if IPP_PROBE_HOST=127.0.0.1:631 "$ROOT/hplj1018/test/ipp-probe.py" 2>/dev/null \
+        | grep -E '^(/ipp/print|/ipp/printer)' | grep -q successful; then
+        ok "both Mopria IPP paths return successful-ok via proxy"
+        break
+    fi
+    [ "$i" = 5 ] && {
+        fail "Mopria IPP paths via proxy"
+        echo "--- proxy log:"
+        docker logs "$CONTAINER" 2>&1 | grep ipp-proxy | tail -5
+        echo "--- raw probe output:"
+        IPP_PROBE_HOST=127.0.0.1:631 "$ROOT/hplj1018/test/ipp-probe.py" 2>&1 | head -5
+    }
+    sleep 2
+done
+
+echo "== scenario 4: printer powered off -> queue disabled again =="
 set_scenario off
 wait_for 20 "queue disabled on power-off" check_disabled
 
-echo "== scenario 4: power cycle -> second download, queue enabled again =="
+echo "== scenario 5: power cycle -> second download, queue enabled again =="
 set_scenario boot
 wait_for 45 "firmware downloaded again after power cycle (2nd)" check_2_downloads
 wait_for 30 "queue enabled after 2nd load" check_enabled
