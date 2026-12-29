@@ -29,6 +29,13 @@ RUN sed -i 's|^Listen /run/cups/cups.sock|Listen /run/cups/cups.sock\nListen 0.0
 # (CUPS has no such paths; Android manual "add by IP" probes only them).
 RUN sed -i 's/^Listen 0.0.0.0:631$/Listen 0.0.0.0:632/' /etc/cups/cupsd.conf
 
+# Never auto-retry a failed job: on this host-based printer a mid-job
+# failure means the printer reset and lost the stream - retry-job would
+# reprint the whole document (JobRetryLimit 20 turned one 1-page job
+# into 38 sheets).  Enforced here so the derived image works from any
+# base, including ghcr images with the old retry-job default.
+RUN sed -i 's/^ErrorPolicy .*/ErrorPolicy abort-job/; s/^JobRetryLimit .*/JobRetryLimit 1/' /etc/cups/cupsd.conf
+
 # Fetch the firmware tarball (same mirror the base image uses for foo2zjs)
 # and convert sihp1018.img to the downloadable sihp1018.dl with foo2zjs'
 # own arm2hpdl tool.
