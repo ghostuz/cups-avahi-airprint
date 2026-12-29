@@ -12,6 +12,17 @@
 #   4. gates the CUPS queue: jobs are only released once FWVER confirms the
 #      firmware was loaded successfully.
 #
+# CRITICAL: while a job is printing, the CUPS usb backend holds the USB
+# interface for the whole job, so a concurrent enumeration (the backend
+# invoked with no arguments) cannot claim the interface and the printer
+# looks ABSENT.  The supervisor must therefore never enumerate while the
+# queue shows "now printing": if it did, the false "absent" would trigger
+# cupsdisable (Pause-Printer), which makes cupsd bounce the active job
+# back to PENDING (cupsdStopPrinter in CUPS sources); the next poll would
+# see FWVER again, cupsenable (Resume-Printer) would restart the job from
+# page 1, and the loop repeats - one print request becomes dozens of pages
+# (observed: 38 sheets from a 1-page PDF, page counter +2 every 10 s).
+#
 # The download is delegated to the CUPS "usb" backend - the exact mechanism
 # foo2zjs' hplj1018 hotplug script uses on CUPS/libusb systems.  Sending the
 # .dl as a "print job" streams it raw to the printer's bulk endpoint, which
@@ -27,12 +38,25 @@
 #   HPLJ1018_URI            pin one usb://... URI (only needed when several
 #                           matching printers are attached)
 #   HPLJ1018_POLL           poll interval, seconds (default 5)
+#   HPLJ1018_IDLE_POLL      poll interval when the printer is loaded and the
+#                           queue is idle (default 60) - a loaded printer
+#                           stays loaded until power-off, so poking it every
+#                           few seconds only disturbs it
+#   HPLJ1018_ABSENT_POLL    poll interval when the printer is absent and no
+#                           jobs are waiting (default 30)
+#   HPLJ1018_STABLE         consecutive FWVER sightings required before the
+#                           queue is enabled (default 2) - the printer
+#                           re-enumerates after a download and the ID can
+#                           briefly read back loaded before the reset
 #   HPLJ1018_VERIFY_WINDOW  seconds to wait for FWVER after a download before
 #                           allowing a retry (default 45)
 #   HPLJ1018_USB_BACKEND    override the CUPS usb backend path (for tests)
 
 FIRMWARE=${HPLJ1018_FIRMWARE:-/usr/share/hplj1018/firmware/sihp1018.dl}
 POLL=${HPLJ1018_POLL:-5}
+IDLE_POLL=${HPLJ1018_IDLE_POLL:-60}
+ABSENT_POLL=${HPLJ1018_ABSENT_POLL:-30}
+STABLE=${HPLJ1018_STABLE:-2}
 VERIFY_WINDOW=${HPLJ1018_VERIFY_WINDOW:-45}
 USB_BACKEND=${HPLJ1018_USB_BACKEND:-/usr/lib/cups/backend/usb}
 PINNED_URI=${HPLJ1018_URI:-}
@@ -49,6 +73,7 @@ last_giveup=0
 last_fwmissing=0
 absent_since=0
 attempts=0
+fwver_streak=0
 download_pid=""
 prev="none"
 
@@ -106,16 +131,48 @@ gate_disable() {
 }
 
 gate_enable() {
-    # Same as above for Resume-Printer.
+    # Same as above for Resume-Printer.  Resume-Printer alone does NOT
+    # clear a manual CUPS-Reject-Jobs: accepting is a separate CUPS state,
+    # so a queue left rejecting (e.g. while fighting a print storm) would
+    # stay rejecting forever once the printer returns.  Also accept jobs,
+    # state-aware like the rest.
     local q
     q=$(find_queue)
     [ -n "$q" ] || return 0
-    [ "$(queue_state)" = "enabled" ] && return 0
-    if cupsenable "$q" >/dev/null 2>&1; then
-        log "queue enabled"
-    else
-        log_gate_failure enable "$q"
+    [ "$(queue_state)" != "enabled" ] && {
+        if cupsenable "$q" >/dev/null 2>&1; then
+            log "queue enabled"
+        else
+            log_gate_failure enable "$q"
+        fi
+    }
+    if ! lpstat -a "$q" 2>/dev/null | grep -q 'accepting requests since'; then
+        if cupsaccept "$q" >/dev/null 2>&1; then
+            log "queue accepting jobs"
+        else
+            log_gate_failure accept "$q"
+        fi
     fi
+}
+
+printer_busy() {
+    # stdout: non-empty when the queue is currently printing (backend is
+    # running and holds the USB interface).  PENDING/held jobs do not
+    # count: no backend process is attached to the device yet.
+    local q
+    q=$(find_queue)
+    [ -n "$q" ] || return 1
+    lpstat -p "$q" 2>/dev/null | grep -q 'now printing'
+}
+
+jobs_pending() {
+    # stdout: non-empty when the queue has not-completed jobs (pending,
+    # held, or printing).  Drives the poll backoff: watch closely only
+    # when there is something to release.
+    local q
+    q=$(find_queue)
+    [ -n "$q" ] || return 1
+    [ -n "$(lpstat -W not-completed -o "$q" 2>/dev/null)" ]
 }
 
 # Android manual "add by IP" sends Get-Printer-Attributes to /ipp/print,
@@ -178,7 +235,7 @@ trap cleanup TERM INT
 
 # --- main loop --------------------------------------------------------------
 
-log "firmware supervisor starting (firmware=$FIRMWARE poll=${POLL}s queue=${QUEUE:-auto})"
+log "firmware supervisor starting (firmware=$FIRMWARE poll=${POLL}s idle=${IDLE_POLL}s absent=${ABSENT_POLL}s stable=${STABLE} queue=${QUEUE:-auto})"
 
 if [ ! -s "$FIRMWARE" ]; then
     log "ERROR: firmware file missing or empty: $FIRMWARE"
@@ -193,6 +250,20 @@ state absent
 while :; do
     now=$(date +%s)
     ensure_default
+
+    # While a job is printing, the backend holds the USB interface and any
+    # enumeration would (a) fail to claim it - the printer looks "absent" -
+    # and (b) the resulting cupsdisable makes cupsd bounce the active job
+    # back to PENDING, so the next cupsenable reprints the document from
+    # page 1.  Never touch the USB device while the printer is printing.
+    if printer_busy; then
+        [ "$prev" != "busy" ] && log "job printing - leaving the USB device alone until it finishes"
+        prev="busy"
+        state busy
+        sleep "$POLL"
+        continue
+    fi
+
     line=$(find_printer_line)
 
     if [ -z "$line" ]; then
@@ -201,6 +272,7 @@ while :; do
         gate_disable
         prev="absent"
         state absent
+        fwver_streak=0
 
         # a long absence starts a fresh attempt budget (new power-on session)
         [ "$absent_since" = "0" ] && absent_since=$now
@@ -217,14 +289,24 @@ while :; do
         uri=$(printf '%s\n' "$line" | sed 's/^direct \(usb:[^ ]*\).*/\1/')
 
         if printf '%s\n' "$line" | grep -q 'FWVER'; then
-            # firmware loaded - release the queue
-            [ "$prev" != "loaded" ] && log "firmware loaded (FWVER present) - queue enabled"
-            gate_enable
-            prev="loaded"
-            state loaded
-            attempts=0
-            download_pid=""
+            # Firmware looks loaded.  One sighting is not enough: after a
+            # download the printer re-enumerates and the ID can briefly
+            # read back as loaded before the reset.  Require STABLE
+            # consecutive sightings before releasing the queue.
+            fwver_streak=$((fwver_streak + 1))
+            if [ "$fwver_streak" -ge "$STABLE" ]; then
+                [ "$prev" != "loaded" ] && log "firmware loaded (FWVER stable) - queue enabled"
+                gate_enable
+                prev="loaded"
+                state loaded
+                attempts=0
+                download_pid=""
+            elif [ "$fwver_streak" = 1 ]; then
+                log "FWVER present but not stable yet ($STABLE sightings required) - queue stays disabled"
+            fi
         else
+            fwver_streak=0
+
             # boot mode - hold the queue, get the firmware in
             [ "$prev" != "boot" ] && log "printer detected without firmware (boot mode)"
             gate_disable
@@ -256,5 +338,15 @@ while :; do
         fi
     fi
 
-    sleep "$POLL"
+    # Back off when there is nothing to do: an idle loaded printer is
+    # left alone almost entirely, and an absent printer is only checked
+    # every ABSENT_POLL seconds.  Watch closely whenever jobs are waiting
+    # or a download is in flight.
+    interval=$POLL
+    if [ "$prev" = "loaded" ] && ! jobs_pending; then
+        interval=$IDLE_POLL
+    elif [ "$prev" = "absent" ] && ! jobs_pending; then
+        interval=$ABSENT_POLL
+    fi
+    sleep "$interval"
 done

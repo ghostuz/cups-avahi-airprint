@@ -17,6 +17,7 @@ MOCK_DIR=${HPLJ1018_MOCK_DIR:-/tmp/hplj1018-mock}
 mkdir -p "$MOCK_DIR"
 
 if [ "$#" -eq 0 ]; then
+    echo list >> "$MOCK_DIR/list.log"
     scenario=$(cat "$MOCK_DIR/scenario" 2>/dev/null || echo off)
     if [ "$scenario" = "booting" ]; then
         n=$(cat "$MOCK_DIR/booting" 2>/dev/null || echo 0)
@@ -39,6 +40,16 @@ if [ "$#" -eq 0 ]; then
             printf 'direct usb://HP/LaserJet%%201018?serial=MOCK "HP LaserJet 1018" "HP LaserJet 1018" "MFG:Hewlett-Packard;MDL:hp LaserJet 1018;CMD:ACL;CLS:PRINTER;DES:hp LaserJet 1018;FWVER:20050101;"\n'
             ;;
     esac
+    exit 0
+fi
+
+# A real print job holds the device for a while (like the real backend:
+# the interface stays claimed for the whole job, so concurrent listings
+# must NOT be attempted).  Downloads exit immediately; the printer resets.
+if [ "$6" != "${HPLJ1018_FIRMWARE:-/usr/share/hplj1018/firmware/sihp1018.dl}" ]; then
+    printf 'job uri=%s file=%s\n' "${DEVICE_URI:-}" "$6" >> "$MOCK_DIR/job.log"
+    echo loaded > "$MOCK_DIR/scenario"
+    sleep 12
     exit 0
 fi
 

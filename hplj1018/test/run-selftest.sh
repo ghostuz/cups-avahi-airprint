@@ -79,6 +79,8 @@ docker run -d --name "$CONTAINER" \
     -e CUPSADMIN=cupsadmin -e CUPSPASSWORD=cupsadmin \
     -e AVAHI_HOSTNAME=hplj1018-selftest \
     -e HPLJ1018_POLL=2 \
+    -e HPLJ1018_ABSENT_POLL=2 \
+    -e HPLJ1018_IDLE_POLL=4 \
     -e HPLJ1018_VERIFY_WINDOW=5 \
     -e HPLJ1018_USB_BACKEND=/mnt/mock/mock-usb-backend.sh \
     -e HPLJ1018_FIRMWARE=/mnt/mock/fw.dl \
@@ -90,9 +92,16 @@ docker run -d --name "$CONTAINER" \
 # cupsd only starts after dbus + avahi are ready (can take ~30s);
 # retry queue creation until it works
 echo "== creating test queue in CUPS =="
+# The queue's backend is selected by URI scheme; register the mock as a
+# backend so REAL print jobs (scenario 6) go through it too, not just the
+# supervisor's listings.  cupsd refuses backends it doesn't own (insecure
+# permissions check), so it must be a root-owned real file, not a symlink
+# to the host-mounted (uid 1000) copy.  HPLJ1018_QUEUE pins the queue name
+# for the supervisor (the mock:// URI has no "usb:...1018" pattern).
+docker exec "$CONTAINER" sh -c 'cp /mnt/mock/mock-usb-backend.sh /usr/lib/cups/backend/mock && chown root:root /usr/lib/cups/backend/mock && chmod 755 /usr/lib/cups/backend/mock' || true
 wait_for 60 "test queue created" \
     docker exec "$CONTAINER" lpadmin -p LaserJet_1018 -E \
-        -v 'usb://HP/LaserJet%201018' -m raw || {
+        -v 'mock://HP/LaserJet%201018' -m raw || {
     docker logs "$CONTAINER" | tail -30; exit 1
 }
 
@@ -131,8 +140,31 @@ set_scenario boot
 wait_for 45 "firmware downloaded again after power cycle (2nd)" check_2_downloads
 wait_for 30 "queue enabled after 2nd load" check_enabled
 
+echo "== scenario 6: no USB enumeration while a job is printing =="
+# The real death loop: while the backend holds the USB interface, any
+# listing reports the printer absent -> cupsdisable bounces the job back
+# to PENDING -> cupsenable reprints it.  The supervisor must not even
+# call the backend while lpstat shows 'now printing'.
+list_count() { [ -f "$MOCK_DIR/list.log" ] && wc -l < "$MOCK_DIR/list.log" || echo 0; }
+check_printing() { docker exec "$CONTAINER" lpstat -p LaserJet_1018 2>/dev/null | grep -q 'now printing'; }
+check_job_done() { ! docker exec "$CONTAINER" lpstat -p LaserJet_1018 2>/dev/null | grep -q 'now printing'; }
+
+before=$(list_count)
+docker exec "$CONTAINER" lp -d LaserJet_1018 -n 1 /etc/hostname >/dev/null 2>&1 \
+    || fail "submit test print"
+wait_for 15 "cupsd reports the job printing" check_printing
+sleep 6   # ~3 supervisor poll cycles at POLL=2
+during=$(list_count)
+[ "$during" = "$before" ] \
+    && ok "no backend listing while printing (list count $before -> $during)" \
+    || fail "supervisor enumerated the USB backend while a job was printing (list count $before -> $during)"
+check_enabled && ok "queue stayed enabled while printing" || fail "queue flipped while printing"
+wait_for 25 "test job finished" check_job_done
+check_listing_resumed() { [ "$(list_count)" -gt "$during" ]; }
+wait_for 10 "listing resumed after the job finished" check_listing_resumed
+
 echo "== supervisor log (tail) =="
-docker logs "$CONTAINER" 2>&1 | grep hplj1018-fw | tail -15
+docker logs "$CONTAINER" 2>&1 | grep hplj1018-fw | tail -20
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

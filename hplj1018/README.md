@@ -54,7 +54,30 @@ The supervisor is a **long-running daemon, not a one-shot startup hook**:
 it keeps watching while the container runs, so each power cycle triggers
 its own download and the queue is only open while firmware is confirmed
 loaded. Current state is written to `/run/hplj1018.state`
-(`absent` / `boot` / `loaded`).
+(`absent` / `boot` / `loaded` / `busy`).
+
+### It never touches the printer while a job is printing
+
+This is load-bearing. While a job prints, the CUPS usb backend holds the
+USB interface; any concurrent enumeration (the backend run with no
+arguments) cannot claim the interface, so the printer looks **absent**.
+Acting on that false reading would be catastrophic:
+
+1. `cupsdisable` (Pause-Printer) makes cupsd bounce the active job back
+   to PENDING (`cupsdStopPrinter` in the CUPS scheduler);
+2. the backend releases the interface, the next poll sees FWVER again,
+   `cupsenable` (Resume-Printer) restarts the job **from page 1**;
+3. repeat forever — one print request turns into dozens of pages
+   (observed in production: a 1-page job produced 38 sheets, the
+   printer's page counter climbing by 2 every 10 s).
+
+So when `lpstat` reports "now printing", the supervisor does nothing but
+wait (`busy` state). Polling also backs off when there is nothing to do:
+an idle loaded printer is only re-checked every `HPLJ1018_IDLE_POLL`
+seconds, an absent printer every `HPLJ1018_ABSENT_POLL` seconds. The
+queue is enabled only after `HPLJ1018_STABLE` consecutive FWVER
+sightings, and enabling also clears a manual CUPS-Reject-Jobs (Resume-
+Printer alone does not).
 
 ## Build & run
 
@@ -98,7 +121,10 @@ device-uri mentions `1018`.
 | `HPLJ1018_FIRMWARE` | `/usr/share/hplj1018/firmware/sihp1018.dl` | Firmware file to download |
 | `HPLJ1018_QUEUE` | *(auto-detect)* | CUPS queue name to gate |
 | `HPLJ1018_URI` | *(first match)* | Pin one `usb://…` URI (several printers attached) |
-| `HPLJ1018_POLL` | `5` | USB poll interval, seconds |
+| `HPLJ1018_POLL` | `5` | USB poll interval, seconds (when watching closely: boot mode, jobs pending, or printing) |
+| `HPLJ1018_IDLE_POLL` | `60` | Poll interval when the printer is loaded and the queue is idle |
+| `HPLJ1018_ABSENT_POLL` | `30` | Poll interval when the printer is absent and no jobs are waiting |
+| `HPLJ1018_STABLE` | `2` | Consecutive `FWVER` sightings required before the queue is enabled |
 | `HPLJ1018_VERIFY_WINDOW` | `45` | Seconds to wait for `FWVER` before a retry |
 | `HPLJ1018_USB_BACKEND` | `/usr/lib/cups/backend/usb` | Backend path override (tests) |
 
@@ -106,12 +132,32 @@ device-uri mentions `1018`.
 
 | Event | Supervisor action |
 |---|---|
-| Container start, printer off | Queue disabled, keeps watching |
-| Container start, printer on & loaded | Queue enabled (no re-download) |
+| Container start, printer off | Queue disabled, keeps watching (absent poll) |
+| Container start, printer on & loaded | Queue enabled after `STABLE` FWVER sightings (no re-download) |
 | Container start, printer in boot mode | Firmware downloaded, then queue enabled |
 | Printer power-cycled / replugged | Boot mode detected → fresh download → queue enabled |
 | Printer unplugged / powered off | Queue disabled until it returns |
+| Job printing | USB device left completely alone; queue/gate untouched until the job finishes |
 | Download fails (3 attempts) | Queue stays disabled, retried after next power cycle |
+
+## Host prerequisites (important on NAS deployments)
+
+- **Blacklist the `usblp` kernel module on the Docker host.** The container
+  talks to the printer over libusb (`/dev/bus/usb`); if the host kernel
+  also binds `usblp`, every backend open/close detaches and re-attaches
+  it, and the kernel driver's re-probe disturbs the printer — this family
+  of printers re-enumerates under that treatment (Debian #663868) and
+  reprints the page in its buffer:
+  ```bash
+  echo "blacklist usblp" > /etc/modprobe.d/blacklist-usblp.conf
+  modprobe -r usblp    # until next reboot
+  ```
+- **Use `ErrorPolicy abort-job` for this queue**, not `retry-job`: when a
+  host-based printer resets mid-job, retrying re-sends the whole document
+  (with `JobRetryLimit 20` one failure can become 20 copies):
+  ```bash
+  lpadmin -p LaserJet_1018 -o printer-error-policy=abort-job
+  ```
 
 ## Firmware licensing
 
